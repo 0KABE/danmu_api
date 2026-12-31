@@ -1,44 +1,83 @@
 name: Fork Sync
 
-permissions:
-    contents: write
-
 on:
-    schedule:
-        - cron: "0 0 * * *"  # 每天午夜执行
-    workflow_dispatch:  # 允许手动触发
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync-main
+  cancel-in-progress: false
 
 jobs:
-    sync_with_upstream:
-        name: Sync with Upstream
-        runs-on: ubuntu-latest
-        if: ${{ github.event.repository.fork }}
+  sync_with_upstream:
+    if: github.repository == '0KABE/danmu_api' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
 
-        steps:
-            - name: Checkout target repo
-              uses: actions/checkout@v5
-              with:
-                token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch and inspect upstream
+        id: review
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/huangxd-/danmu_api.git main
+          base="$(git merge-base HEAD FETCH_HEAD)"
+          upstream="$(git rev-parse FETCH_HEAD)"
+          printf 'upstream=%s\n' "$upstream" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "Already up to date." >> "$GITHUB_STEP_SUMMARY"
+            echo "sync=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Review even changes reverted later within the incoming history.
+          workflows="$(git log --full-history --format=%h "$base..$upstream" -- .github/workflows/)"
+          if [[ -n "$workflows" ]]; then
+            echo "::error::Upstream workflow changes require manual review and merge; no push attempted."
+            printf '### Manual review required\nUpstream commit: `%s`\n\nReview .github/workflows/ before merging; no code was pushed.\n' "$upstream" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "sync=true" >> "$GITHUB_OUTPUT"
 
-            - name: Sync Upstream
-              uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.3
-              with:
-                  target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-                  upstream_sync_repo: huangxd-/danmu_api
-                  upstream_sync_branch: main
-                  target_sync_branch: main
-                  test_mode: false
+      - name: Merge upstream (without executing upstream code)
+        if: steps.review.outputs.sync == 'true'
+        env:
+          UPSTREAM_SHA: ${{ steps.review.outputs.upstream }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-ff --no-edit "$UPSTREAM_SHA"
+          # Fail closed if a merge changes any CI workflow.
+          if ! git diff --quiet HEAD^1 HEAD -- .github/workflows/; then
+            echo "::error::Merged workflow files changed; manual review required."
+            exit 1
+          fi
 
-            - name: Check for new commits
-              if: success()
-              run: echo "Sync completed successfully"
-
-            - name: Check for Failure
-              if: failure()
-              run: |
-                  echo "[Error] Sync failed. This might be due to:"
-                  echo "1. Changes in the upstream workflow file"
-                  echo "2. Merge conflicts that need manual resolution"
-                  echo "3. Network issues"
-                  echo "Please check the logs and consider manual sync if needed."
-                  exit 1
+      - name: Push only the reviewed merge
+        if: steps.review.outputs.sync == 'true'
+        env:
+          FORK_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$FORK_SYNC_TOKEN" ]]; then
+            echo "::error::Configure the repository-scoped FORK_SYNC_TOKEN secret."
+            exit 1
+          fi
+          # Authenticate only this push; do not persist the token.
+          # No upstream program, package install or script runs in this job.
+          basic_auth="$(printf 'x-access-token:%s' "$FORK_SYNC_TOKEN" | base64 -w0)"
+          echo "::add-mask::$basic_auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic_auth" push origin HEAD:refs/heads/main
+          echo "Upstream merge pushed without force; push-triggered tests run separately." >> "$GITHUB_STEP_SUMMARY"
