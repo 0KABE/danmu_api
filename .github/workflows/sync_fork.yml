@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: fork-sync-main
@@ -67,17 +67,13 @@ jobs:
       - name: Push only the reviewed merge
         if: steps.review.outputs.sync == 'true'
         env:
-          FORK_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "$FORK_SYNC_TOKEN" ]]; then
-            echo "::error::Configure the repository-scoped FORK_SYNC_TOKEN secret."
-            exit 1
-          fi
           # Authenticate only this push; do not persist the token.
           # No upstream program, package install or script runs in this job.
-          basic_auth="$(printf 'x-access-token:%s' "$FORK_SYNC_TOKEN" | base64 -w0)"
+          basic_auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
           echo "::add-mask::$basic_auth"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic_auth" push origin HEAD:refs/heads/main
-          echo "Upstream merge pushed without force; push-triggered tests run separately." >> "$GITHUB_STEP_SUMMARY"
+          echo "Upstream merge pushed without force; GitHub Actions push workflows are not triggered by GITHUB_TOKEN." >> "$GITHUB_STEP_SUMMARY"
